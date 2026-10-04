@@ -110,7 +110,13 @@ router.post('/', adminMiddleware, upload.single('file'), async (req, res) => {
       rawText = await extractText(req.file);
     } catch (e) {
       console.error('[exam-extract] text extraction failed:', e.message);
-      return res.status(400).json({ error: 'Could not read that file. If it\'s a legacy .doc, try re-saving it as .docx or PDF first.' });
+      // Admin-only endpoint, so it's safe (and far more useful than guessing) to surface the
+      // real error here — a "Cannot find module" means the server needs a fresh `npm install`
+      // deploy; anything else is a genuine file-parsing problem worth seeing exactly as-is.
+      const hint = /cannot find module/i.test(e.message)
+        ? ' (the server is missing a required package — it needs to be redeployed with the latest package.json)'
+        : '';
+      return res.status(400).json({ error: `Could not read that file: ${e.message}${hint}` });
     }
     if (!rawText || rawText.trim().length < 20) {
       return res.status(400).json({ error: 'No readable text found in that file — is it a scanned image rather than typed text?' });

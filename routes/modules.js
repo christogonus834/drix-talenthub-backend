@@ -317,6 +317,28 @@ router.get('/admin/exam/:trackId', adminMiddleware, async (req, res) => {
   }
 });
 
+// ── Admin: Delete the exam for a track ────────────────────────────────
+// Also removes its questions and any fellow attempts (both reference exam_id), since an attempt
+// against a now-deleted exam is meaningless to keep around. Capstone unlock and certificate
+// eligibility for this track just stop requiring an exam at all once this runs — same as a
+// track that never had one configured.
+router.delete('/admin/exam/:trackId', adminMiddleware, async (req, res) => {
+  try {
+    const { data: exam } = await supabase.from('exams').select('id').eq('track_id', req.params.trackId).maybeSingle();
+    if (!exam) return res.status(404).json({ error: 'No exam found for this track.' });
+
+    await supabase.from('exam_attempts').delete().eq('exam_id', exam.id);
+    await supabase.from('exam_questions').delete().eq('exam_id', exam.id);
+    const { error } = await supabase.from('exams').delete().eq('id', exam.id);
+    if (error) throw error;
+
+    res.json({ success: true });
+  } catch (err) {
+    console.error('Delete exam error:', err);
+    res.status(500).json({ error: 'Failed to delete exam.' });
+  }
+});
+
 // ══════════════════════════════════════════════════════════════════════
 // FELLOW ROUTES — wildcards AFTER all specific routes
 // Locked modules answer 423 (not 403) so the frontend does not treat it as a logged-out session.
