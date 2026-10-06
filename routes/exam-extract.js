@@ -75,7 +75,7 @@ ${text.slice(0, MAX_TEXT_CHARS)}
 async function callGemini(prompt) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) return null;
-  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const model = process.env.GEMINI_MODEL || 'gemini-flash-latest'; // stays current automatically — see routes/ai.js's model list for why 2.5/2.0 were retired
   const res = await _fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
     body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.1, maxOutputTokens: 8192 } }),
@@ -113,9 +113,12 @@ router.post('/', adminMiddleware, upload.single('file'), async (req, res) => {
       // Admin-only endpoint, so it's safe (and far more useful than guessing) to surface the
       // real error here — a "Cannot find module" means the server needs a fresh `npm install`
       // deploy; anything else is a genuine file-parsing problem worth seeing exactly as-is.
-      const hint = /cannot find module/i.test(e.message)
-        ? ' (the server is missing a required package — it needs to be redeployed with the latest package.json)'
-        : '';
+      let hint = '';
+      if (/cannot find module/i.test(e.message)) {
+        hint = ' (the server is missing a required package — it needs to be redeployed with the latest package.json)';
+      } else if (/xref|fontdescriptor|bad.?pdf|invalid.*pdf/i.test(e.message)) {
+        hint = ' — this PDF\'s internal structure is corrupted (common with some PDF export tools), not something we can parse around. Try re-exporting it fresh (e.g. open it and "Print to PDF" / "Save As" again), or upload the original as a .docx instead.';
+      }
       return res.status(400).json({ error: `Could not read that file: ${e.message}${hint}` });
     }
     if (!rawText || rawText.trim().length < 20) {
