@@ -1,7 +1,21 @@
 // routes/exam-extract.js — admin uploads a PDF/Word doc of questions + answers they've already
-// written, we extract the raw text and ask the AI to STRUCTURE it into {question, options,
-// correct_answer} JSON. The AI never invents questions — it only reformats what's already on
-// the page. Admin reviews/edits the result in the UI before anything is saved to the exam.
+// written, we extract the raw text and PARSE it directly into {question, options, correct_answer}
+// JSON using pattern matching — no AI provider involved at all. This only reformats what's
+// already on the page; it can never invent a question. Admin reviews/edits the result before
+// anything is saved to the exam.
+//
+// Works reliably when the document follows a consistent numbered-question format:
+//   1. Question text here?
+//   A) First option
+//   B) Second option
+//   C) Third option
+//   D) Fourth option
+//   Answer: B
+// — question numbering can be "1.", "1)", "Q1.", "Question 1:"; options can be "A.", "A)", "(A)",
+// lowercase too; the correct answer can be an "Answer:"/"Correct:" line, a "(correct)" suffix on
+// an option, **bold**/*italic* markdown around an option, or a separate "Answer Key" section at
+// the end (e.g. "1. B  2. A  3. D"). Anything that doesn't match a recognizable pattern is left
+// for the admin to add manually — there's no AI fallback trying to guess at messy formatting.
 const express = require('express');
 const router = express.Router();
 const multer = require('multer');
@@ -21,9 +35,6 @@ const upload = multer({
   },
 });
 
-const MAX_TEXT_CHARS = 20000; // generous for even a large exam; keeps the AI call fast and cheap
-const _fetch = globalThis.fetch || require('node-fetch');
-
 async function extractText(file) {
   if (file.mimetype === 'application/pdf') {
     const pdfParse = require('pdf-parse');
@@ -37,87 +48,89 @@ async function extractText(file) {
   return result.value;
 }
 
-function extractJsonArray(text) {
-  const cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
-  const start = cleaned.indexOf('[');
-  const end = cleaned.lastIndexOf(']');
-  if (start === -1 || end === -1 || end <= start) return null;
-  try { return JSON.parse(cleaned.slice(start, end + 1)); } catch (e) { return null; }
-}
+const Q_START_RE = /^\s*(?:Q(?:uestion)?\s*)?(\d{1,3})\s*[\.\)\:]\s+(.*)$/i;
+const OPT_RE = /^\s*[\(\[]?([A-Da-d])[\.\)\]]\s+(.*)$/;
+const ANSWER_LINE_RE = /^\s*(?:Correct\s*)?Answer\s*[:\-]?\s*\(?([A-Da-d])\)?\s*$/i;
+const ANSWER_KEY_HEADER_RE = /^\s*Answer\s*Key\b/i;
+const ANSWER_KEY_ENTRY_RE = /(\d{1,3})[\.\)\:]?\s*[:\-]?\s*\(?([A-Da-d])\)?/g;
 
-function buildPrompt(text) {
-  return `You will be given raw text extracted from a document of multiple-choice exam questions that a human has ALREADY written, each with 4 answer options and the correct answer already indicated somehow (bolded, marked with an asterisk, written as "Answer: B" / "Correct: C", or listed in a separate answer key at the end of the document).
+function parseQuestionsFromText(text) {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const questions = [];   // { number, question, options: [], correct_answer }
+  const answerKey = {};   // question number (string) -> letter
+  let current = null;
+  let inAnswerKey = false;
 
-Your job is ONLY to reformat what is already there into JSON — never invent, rewrite, or add questions that aren't in the text.
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
 
-Return ONLY a JSON array, nothing else, in exactly this shape:
-[
-  {"question": "question text without its number", "options": ["option A text", "option B text", "option C text", "option D text"], "correct_answer": "A"}
-]
+    if (ANSWER_KEY_HEADER_RE.test(line)) { inAnswerKey = true; continue; }
 
-Rules:
-- correct_answer must be the LETTER (A, B, C, or D) matching the correct option's position — never the option's text.
-- If you genuinely cannot tell which option is correct for a question, set correct_answer to null — never guess.
-- If a question has fewer than 4 options, leave the remaining slots as empty strings.
-- Extract every question you can find, even if formatting is inconsistent across the document.
-- Strip question numbers (e.g. "1.", "Q3)") from the question text itself.
+    if (inAnswerKey) {
+      for (const m of line.matchAll(ANSWER_KEY_ENTRY_RE)) answerKey[m[1]] = m[2].toUpperCase();
+      continue;
+    }
 
-Document text:
-"""
-${text.slice(0, MAX_TEXT_CHARS)}
-"""`;
-}
+    const qm = Q_START_RE.exec(line);
+    if (qm) {
+      if (current) questions.push(current);
+      current = { number: qm[1], question: qm[2].trim(), options: [], correct_answer: null };
+      continue;
+    }
 
-// Minimal, happy-path provider calls — deliberately simpler than routes/ai.js's fellow-chat
-// logic (no caching/cooldown/throttle machinery), since this is a low-frequency admin action
-// where a clear error and a retry button is perfectly fine. Kept fully separate from ai.js so
-// nothing here can ever affect the fellow-facing AI assistant.
-async function callGemini(prompt) {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) return null;
-  const model = process.env.GEMINI_MODEL || 'gemini-flash-latest'; // stays current automatically — see routes/ai.js's model list for why 2.5/2.0 were retired
-  const res = await _fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.1, maxOutputTokens: 8192 } }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (data.error) { console.error('[exam-extract] Gemini error:', data.error.message); return null; }
-  return (data.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
-}
+    const am = ANSWER_LINE_RE.exec(line);
+    if (am && current) { current.correct_answer = am[1].toUpperCase(); continue; }
 
-async function callGroq(prompt) {
-  const key = process.env.GROQ_API_KEY;
-  if (!key) return null;
-  const model = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
-  const res = await _fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
-    body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], temperature: 0.1, max_tokens: 8192 }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (data.error) { console.error('[exam-extract] Groq error:', data.error.message); return null; }
-  return data.choices?.[0]?.message?.content || null;
+    // Strip **bold**/*italic* wrapping the WHOLE option line (letter included — e.g. a doc-to-text
+    // conversion often emits "**C) option text**") before matching, so the letter-prefix regex
+    // still sees a clean "C) option text" underneath. A bold-wrapped line is treated as correct.
+    let optLine = line;
+    let boldWrapped = false;
+    const boldMatch = /^(\*{1,2})(.+?)\1$/.exec(optLine);
+    if (boldMatch) { optLine = boldMatch[2].trim(); boldWrapped = true; }
+
+    const om = OPT_RE.exec(optLine);
+    if (om && current) {
+      let optText = om[2].trim();
+      let isCorrect = boldWrapped;
+      if (/\(correct\)\s*$/i.test(optText)) { isCorrect = true; optText = optText.replace(/\(correct\)\s*$/i, '').trim(); }
+      current.options.push(optText);
+      if (isCorrect) current.correct_answer = om[1].toUpperCase();
+      continue;
+    }
+
+    // Not a question start, answer line, or option — treat as a continuation of the question
+    // text (for questions that wrap onto a second line before the options begin).
+    if (current && current.options.length === 0) current.question += ' ' + line;
+  }
+  if (current) questions.push(current);
+
+  questions.forEach(q => { if (!q.correct_answer && answerKey[q.number]) q.correct_answer = answerKey[q.number]; });
+
+  return questions
+    .filter(q => q.question.trim() && q.options.length >= 2)
+    .map(q => ({
+      question: q.question.replace(/\s+/g, ' ').trim().slice(0, 1000),
+      options: Array.from({ length: 4 }, (_, i) => (q.options[i] || '').trim().slice(0, 500)),
+      correct_answer: ['A', 'B', 'C', 'D'].includes(q.correct_answer) ? q.correct_answer : null,
+    }));
 }
 
 router.post('/', adminMiddleware, upload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
-    if (!process.env.GEMINI_API_KEY && !process.env.GROQ_API_KEY) {
-      return res.status(503).json({ error: 'No AI provider is configured on the server (GEMINI_API_KEY or GROQ_API_KEY).' });
-    }
 
     let rawText;
     try {
       rawText = await extractText(req.file);
     } catch (e) {
       console.error('[exam-extract] text extraction failed:', e.message);
-      // Admin-only endpoint, so it's safe (and far more useful than guessing) to surface the
-      // real error here — a "Cannot find module" means the server needs a fresh `npm install`
-      // deploy; anything else is a genuine file-parsing problem worth seeing exactly as-is.
       let hint = '';
       if (/cannot find module/i.test(e.message)) {
         hint = ' (the server is missing a required package — it needs to be redeployed with the latest package.json)';
       } else if (/xref|fontdescriptor|bad.?pdf|invalid.*pdf/i.test(e.message)) {
-        hint = ' — this PDF\'s internal structure is corrupted (common with some PDF export tools), not something we can parse around. Try re-exporting it fresh (e.g. open it and "Print to PDF" / "Save As" again), or upload the original as a .docx instead.';
+        hint = ' — this PDF\'s internal structure is corrupted (common with some PDF export tools), not something we can parse around. Try re-exporting it fresh (e.g. open it and "Print to PDF" / "Save As" again), or upload it as a .docx instead.';
       }
       return res.status(400).json({ error: `Could not read that file: ${e.message}${hint}` });
     }
@@ -125,26 +138,14 @@ router.post('/', adminMiddleware, upload.single('file'), async (req, res) => {
       return res.status(400).json({ error: 'No readable text found in that file — is it a scanned image rather than typed text?' });
     }
 
-    const prompt = buildPrompt(rawText);
-    let reply = await callGemini(prompt);
-    if (!reply) reply = await callGroq(prompt);
-    if (!reply) return res.status(502).json({ error: 'The AI parser is temporarily unavailable. Please try again shortly.' });
-
-    const questions = extractJsonArray(reply);
-    if (!Array.isArray(questions) || !questions.length) {
-      return res.status(502).json({ error: "Couldn't find any recognizable questions in that document. Double-check the formatting, or enter them manually." });
+    const questions = parseQuestionsFromText(rawText);
+    if (!questions.length) {
+      return res.status(400).json({
+        error: "Couldn't find any recognizable questions. Make sure each question starts with a number (e.g. \"1.\") and each option starts with a letter (e.g. \"A)\"), or enter them manually below.",
+      });
     }
 
-    // Light validation/cleanup — never trust the AI's output shape blindly.
-    const cleaned = questions
-      .filter(q => q && typeof q.question === 'string' && q.question.trim())
-      .map(q => ({
-        question: String(q.question).trim().slice(0, 1000),
-        options: Array.from({ length: 4 }, (_, i) => String(q.options?.[i] ?? '').trim().slice(0, 500)),
-        correct_answer: ['A', 'B', 'C', 'D'].includes(q.correct_answer) ? q.correct_answer : null,
-      }));
-
-    res.json({ success: true, questions: cleaned, truncated: rawText.length > MAX_TEXT_CHARS });
+    res.json({ success: true, questions });
   } catch (err) {
     console.error('Exam extraction error:', err);
     if (err.message?.includes('Please upload a PDF')) return res.status(400).json({ error: err.message });
