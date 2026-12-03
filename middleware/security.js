@@ -31,6 +31,10 @@ const uploadLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, max: 40, standardHeaders: true, legacyHeaders: false,
   message: json429('Upload limit reached. Try again in 1 hour.'),
 });
+const codeLimiter = rateLimit({            // code playground saves/opens
+  windowMs: 60 * 60 * 1000, max: 200, standardHeaders: true, legacyHeaders: false,
+  message: json429('Too many saves. Please wait a bit and try again.'),
+});
 const aiLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false,
   message: json429('AI assistant limit reached. Try again later.'),
@@ -95,6 +99,6 @@ function idempotencyMiddleware(req, res, next) {
 }
 
 module.exports = {
-  globalLimiter, authLimiter, registerLimiter, publicWriteLimiter, uploadLimiter, aiLimiter,
+  globalLimiter, authLimiter, registerLimiter, publicWriteLimiter, uploadLimiter, aiLimiter, codeLimiter,
   hideServerInfo, auditLog, adminAuditMiddleware, idempotencyMiddleware,
 };
